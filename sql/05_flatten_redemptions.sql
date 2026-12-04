@@ -1,0 +1,138 @@
+USE ROLE SYSADMIN;
+USE WAREHOUSE SKYPOINTS_WH;
+USE DATABASE SKYPOINTS_DB;
+
+-- Flatten nested redemption transactions
+
+SELECT
+    R.JSON_PAYLOAD:member_id::VARCHAR
+        AS MEMBER_ID,
+
+    TRY_TO_DATE(
+        R.JSON_PAYLOAD:feed_date::VARCHAR,
+        'YYYYMMDD'
+    ) AS FEED_DATE,
+
+    F.VALUE:txn_id::VARCHAR
+        AS TXN_ID,
+
+    TRY_TO_DATE(
+        F.VALUE:txn_date::VARCHAR,
+        'YYYYMMDD'
+    ) AS TXN_DATE,
+
+    F.VALUE:partner::VARCHAR
+        AS PARTNER,
+
+    F.VALUE:miles_redeemed::NUMBER
+        AS MILES_REDEEMED,
+
+    F.VALUE:status::VARCHAR
+        AS STATUS
+
+FROM RAW.RAW_REDEMPTIONS R,
+LATERAL FLATTEN(
+    INPUT => R.JSON_PAYLOAD:redemptions
+) F;
+
+MERGE INTO TARGET.REDEMPTION_TRANSACTIONS T
+
+USING (
+
+    SELECT DISTINCT
+        R.JSON_PAYLOAD:member_id::VARCHAR
+            AS MEMBER_ID,
+
+        TRY_TO_DATE(
+            R.JSON_PAYLOAD:feed_date::VARCHAR,
+            'YYYYMMDD'
+        ) AS FEED_DATE,
+
+        F.VALUE:txn_id::VARCHAR
+            AS TXN_ID,
+
+        TRY_TO_DATE(
+            F.VALUE:txn_date::VARCHAR,
+            'YYYYMMDD'
+        ) AS TXN_DATE,
+
+        F.VALUE:partner::VARCHAR
+            AS PARTNER,
+
+        TRY_TO_NUMBER(
+            F.VALUE:miles_redeemed::VARCHAR
+        ) AS MILES_REDEEMED,
+
+        F.VALUE:status::VARCHAR
+            AS STATUS
+
+    FROM RAW.RAW_REDEMPTIONS R,
+    LATERAL FLATTEN(
+        INPUT => R.JSON_PAYLOAD:redemptions
+    ) F
+
+    WHERE MEMBER_ID IS NOT NULL
+      AND TXN_ID IS NOT NULL
+      AND FEED_DATE IS NOT NULL
+      AND TXN_DATE IS NOT NULL
+      AND MILES_REDEEMED >= 0
+
+    QUALIFY ROW_NUMBER() OVER (
+        PARTITION BY TXN_ID
+        ORDER BY FEED_DATE DESC,
+                 R.RAW_RECORD_ID DESC,
+                 F.INDEX DESC
+    ) = 1
+
+) S
+
+ON T.TXN_ID = S.TXN_ID
+
+WHEN MATCHED
+AND S.FEED_DATE >= T.FEED_DATE
+
+THEN UPDATE SET
+
+    T.MEMBER_ID = S.MEMBER_ID,
+    T.FEED_DATE = S.FEED_DATE,
+    T.TXN_DATE = S.TXN_DATE,
+    T.PARTNER = S.PARTNER,
+    T.MILES_REDEEMED = S.MILES_REDEEMED,
+    T.STATUS = S.STATUS
+
+WHEN NOT MATCHED THEN
+
+INSERT (
+    MEMBER_ID,
+    FEED_DATE,
+    TXN_ID,
+    TXN_DATE,
+    PARTNER,
+    MILES_REDEEMED,
+    STATUS
+)
+
+VALUES (
+    S.MEMBER_ID,
+    S.FEED_DATE,
+    S.TXN_ID,
+    S.TXN_DATE,
+    S.PARTNER,
+    S.MILES_REDEEMED,
+    S.STATUS
+);
+
+SELECT
+    R.MEMBER_ID,
+    M.MEMBER_NAME,
+    M.COUNTRY,
+    M.TIER_CODE,
+    R.TXN_ID,
+    R.PARTNER,
+    R.MILES_REDEEMED,
+    R.STATUS
+
+FROM TARGET.REDEMPTION_TRANSACTIONS R
+
+LEFT JOIN TARGET.MEMBER_CURRENT M
+    ON R.MEMBER_ID = M.GLOBAL_MEMBER_ID;
